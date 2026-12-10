@@ -193,17 +193,23 @@ describe('server', function()
 
   it('serverlist({peer=true}) gets peer sessions (concurrently)', function()
     t.skip(is_os('win'), 'peer discovery is not supported on Windows')
-    -- Set XDG_RUNTIME_DIR to a temp dir to properly test serverlist({peer=true}). #35492
-    local tmp_dir = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
+    -- Peer run dirs share an "nvim.*" parent, like the per-user tempdir layout on macOS.
+    local base = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
+    local user_dir = base .. '/nvim.test'
+    mkdir(user_dir)
+    finally(function()
+      n.rmdir(base)
+    end)
+    local tmp_dir = assert(vim.uv.fs_mkdtemp(user_dir .. '/XXXXXX'))
     local current_server = clear({ env = { XDG_RUNTIME_DIR = tmp_dir } })
 
     local old_servs_num = #fn.serverlist({ peer = true })
     local peer_temp = n.new_pipename()
     local peer_name = peer_temp:match('[^/]*$')
 
-    local tmp_dir2 = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
+    local tmp_dir2 = assert(vim.uv.fs_mkdtemp(user_dir .. '/XXXXXX'))
     local peer_addr = ('%s/%s'):format(tmp_dir2, peer_name)
-    -- Set XDG_RUNTIME_DIR to a temp dir in this session to properly test serverlist({peer = true}). See #35492
+    -- Set XDG_RUNTIME_DIR to a sibling temp dir in this session to properly test serverlist({peer = true}). See #35492
     local client = n.new_session(true, {
       args = { '--clean', '--listen', peer_addr, '--embed' },
       env = { XDG_RUNTIME_DIR = tmp_dir2 },
@@ -256,17 +262,15 @@ describe('server', function()
     eq(peer_active, peer_entry.active)
 
     -- Queries peers concurrently, omits unresponsive ones (connection accepted, but no answer).
-    local hung_dir = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
     local hung = {} ---@type uv.uv_pipe_t[]
     finally(function()
       for _, pipe in ipairs(hung) do
         pipe:close()
       end
-      n.rmdir(hung_dir)
     end)
     for i = 1, 4 do
       local pipe = assert(vim.uv.new_pipe())
-      assert(pipe:bind(('%s/nvim.hung.%d'):format(hung_dir, i)))
+      assert(pipe:bind(('%s/nvim.hung.%d'):format(tmp_dir, i)))
       assert(pipe:listen(8, function() end))
       table.insert(hung, pipe)
     end
@@ -283,16 +287,86 @@ describe('server', function()
     client:close()
   end)
 
+  it('serverlist({peer=true}) discovery is depth-bounded and never recurses #43164', function()
+    t.skip(is_os('win'), 'peer discovery is not supported on Windows')
+    local base = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
+    local user_dir = base .. '/nvim.test'
+    local run_dir = user_dir .. '/run'
+    local peer_dir = user_dir .. '/peer'
+    local mount_dir = run_dir .. '/gvfs'
+    mkdir(user_dir)
+    mkdir(run_dir)
+    mkdir(peer_dir)
+    mkdir(mount_dir)
+    finally(function()
+      n.rmdir(base)
+    end)
+    -- A socket below a mount-like subdirectory of the run dir must never be searched.
+    local mount_sock = mount_dir .. '/nvim.mount.1'
+    local mount_pipe = assert(vim.uv.new_pipe())
+    assert(mount_pipe:bind(mount_sock))
+    finally(function()
+      mount_pipe:close()
+    end)
+
+    clear({ env = { XDG_RUNTIME_DIR = run_dir } })
+
+    local res = n.exec_lua(function()
+      local fs = vim.fs
+      local dir, find = fs.dir, fs.find
+      local calls = {}
+      local find_called = false
+      fs.dir = function(path, opts)
+        table.insert(calls, { vim.fs.normalize(path), opts and opts.depth })
+        return dir(path, opts)
+      end
+      fs.find = function(...)
+        find_called = true
+        return find(...)
+      end
+      local ok, ret = pcall(vim.fn.serverlist, { info = true })
+      fs.dir, fs.find = dir, find
+      return { ok = ok, ret = ret, calls = calls, find_called = find_called }
+    end)
+
+    eq(true, res.ok)
+    eq(false, res.find_called)
+
+    local scanned = {}
+    for _, call in ipairs(res.calls) do
+      local path, depth = call[1], call[2]
+      scanned[path] = true
+      eq(
+        true,
+        depth == nil or depth == 1,
+        ('vim.fs.dir(%s) traversed with depth %s'):format(path, tostring(depth))
+      )
+    end
+    for path in pairs(scanned) do
+      local allowed = path == run_dir or path == user_dir or vim.fs.dirname(path) == user_dir
+      eq(true, allowed, ('unexpected directory scanned: %s'):format(path))
+    end
+    eq(true, scanned[run_dir] == true)
+    eq(true, scanned[peer_dir] == true)
+    eq(nil, scanned[mount_dir])
+
+    local addrs = {}
+    for _, s in ipairs(res.ret) do
+      addrs[s.addr] = true
+    end
+    eq(nil, addrs[mount_sock])
+  end)
+
   it(':connect (no args) shows peers + ssh hosts', function()
     t.skip(is_os('win'), 'peer discovery is not supported on Windows')
-    local base = vim.fs.dirname(t.tmpname(false))
-    local run_dir = assert(vim.uv.fs_mkdtemp(base .. '/XXXXXX'))
-    local peer_dir = assert(vim.uv.fs_mkdtemp(base .. '/XXXXXX'))
+    local base = assert(vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/XXXXXX'))
+    local user_dir = base .. '/nvim.test'
+    mkdir(user_dir)
+    local run_dir = assert(vim.uv.fs_mkdtemp(user_dir .. '/XXXXXX'))
+    local peer_dir = assert(vim.uv.fs_mkdtemp(user_dir .. '/XXXXXX'))
     local home = assert(vim.uv.fs_mkdtemp(base .. '/XXXXXX'))
     finally(function()
-      n.rmdir(peer_dir)
-      n.rmdir(run_dir)
-      n.rmdir(home)
+      n.rmdir(base)
     end)
     t.mkdir(home .. '/.ssh')
     t.write_file(home .. '/.ssh/config', 'Host *\n  User me\nHost host1 host2\n  Port 22\n')

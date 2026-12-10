@@ -60,6 +60,29 @@ local function probe(servers, timeout)
   return answers
 end
 
+--- Directories that may contain peer sockets, bounded to avoid recursing into unrelated
+--- directories or mount points (e.g. gvfs under $XDG_RUNTIME_DIR). #43164
+---
+--- Searches stdpath("run") and, when its parent is a per-user "nvim.*" tempdir (macOS), that
+--- parent's immediate subdirectories, where peer instances live.
+--- @return string[]
+local function peer_run_dirs()
+  local run = vim.fs.normalize(vim.fn.stdpath('run'))
+  local dirs = { run }
+  local parent = vim.fs.dirname(run)
+  if vim.fs.basename(parent):match('^nvim%.') then
+    for name, kind in vim.fs.dir(parent) do
+      if kind == 'directory' then
+        local dir = vim.fs.joinpath(parent, name)
+        if dir ~= run then
+          table.insert(dirs, dir)
+        end
+      end
+    end
+  end
+  return dirs
+end
+
 --- Called by builtin serverlist(). Returns the combined server list (own + peers).
 ---
 ---@class vim.ServerInfo
@@ -108,14 +131,15 @@ function M.serverlist(opts, addrs)
   -- Discover peer servers in stdpath("run").
   -- TODO: track TCP servers, somehow.
   -- TODO: support Windows named pipes.
-  local root = vim.fs.normalize(vim.fn.stdpath('run') .. '/..')
-  local socket_paths = vim.fs.find(function(name, _)
-    return name:match('nvim.*')
-  end, { path = root, type = 'socket', limit = math.huge })
-
-  socket_paths = vim.tbl_filter(function(sock)
-    return not seen[sock]
-  end, socket_paths)
+  local socket_paths = {} ---@type string[]
+  for _, dir in ipairs(peer_run_dirs()) do
+    for name, kind in vim.fs.dir(dir) do
+      local sock = vim.fs.joinpath(dir, name)
+      if kind == 'socket' and name:match('nvim.*') and not seen[sock] then
+        table.insert(socket_paths, sock)
+      end
+    end
+  end
   -- Only responding servers.
   local answers = probe(socket_paths, 1000)
   for _, sock in ipairs(socket_paths) do
